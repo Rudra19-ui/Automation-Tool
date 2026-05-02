@@ -1,0 +1,521 @@
+================================================================================
+  AUTOMATER — NODE-BASED WORKFLOW AUTOMATION TOOL
+  Comprehensive project documentation (including email automation)
+================================================================================
+Document generated from repository source. Last verified against codebase: 2026.
+
+--------------------------------------------------------------------------------
+TABLE OF CONTENTS
+--------------------------------------------------------------------------------
+1. Executive summary
+2. Purpose and capabilities
+3. Architecture overview
+4. Technology stack
+5. Repository layout
+6. Data model (backend)
+7. REST API surface
+8. Workflow execution engine
+9. Node types (summary)
+10. EMAIL AUTOMATION — complete specification
+11. Environment variables and deployment
+12. Local development workflow
+13. Security, limits, and operational notes
+
+================================================================================
+1. EXECUTIVE SUMMARY
+================================================================================
+
+Automater is a web application for building visual automation pipelines. Users
+design workflows on a canvas (nodes and directed edges). When the user runs a
+workflow, a Django backend walks the graph, executes each node through a Python
+executor, and persists structured execution logs. A notable capability is bulk
+email via Gmail SMTP, with optional Excel-driven recipient lists and simple
+personalization placeholders.
+
+Frontend: React (Vite), React Flow canvas, Tailwind CSS, Axios.
+Backend: Django + Django REST Framework, SQLite by default or PostgreSQL when
+configured, CORS enabled for local Vite origins.
+
+
+================================================================================
+2. PURPOSE AND CAPABILITIES
+================================================================================
+
+- Drag-and-drop workflow authoring on a canvas.
+- Save workflows as JSON graphs (nodes, edges, positions, per-node data).
+- Run workflows on demand; view per-run execution logs with timing, inputs,
+  outputs, and failure hints.
+- Optional AI-assisted workflow generation and an AI processing node (OpenAI),
+  when OPENAI_API_KEY is set.
+- Bulk email sending through a dedicated Email node (Gmail App Password).
+
+
+================================================================================
+3. ARCHITECTURE OVERVIEW
+================================================================================
+
+[Browser: React SPA]
+       |
+       |  HTTP (/api proxied to Django in dev via Vite)
+       v
+[Django REST: workflows CRUD + run + logs + AI endpoints]
+       |
+       v
+[Workflow engine] --reads--> [node_registry] --dispatches--> [executors/*]
+       |
+       v
+[Persistence: Workflow + ExecutionLog models]
+
+Workflow definition (json_definition) is the single source of truth for the
+graph. Execution is synchronous within the HTTP request that calls POST .../run/.
+
+
+================================================================================
+4. TECHNOLOGY STACK
+================================================================================
+
+Frontend (frontend/package.json ecosystem):
+- React, React Router
+- React Flow (@xyflow/react / reactflow) for the node editor
+- Vite (dev server, build)
+- Tailwind CSS, PostCSS
+- Axios for API calls; base path "/api" with Vite proxy to 127.0.0.1:8000
+
+Backend (backend/requirements.txt — selected):
+- Django (>=4.2), djangorestframework
+- djangorestframework-simplejwt (JWT endpoints exist; API largely AllowAny)
+- django-cors-headers
+- python-dotenv (settings load .env)
+- openpyxl (Excel .xlsx parsing for email recipients)
+- psycopg2-binary, celery, redis (present in requirements; primary path in this
+  repo is synchronous engine execution)
+- gunicorn (deployment)
+
+Email delivery is implemented with Python standard library smtplib and
+email.message.EmailMessage (not Nodemailer — that applies to Node.js stacks).
+
+
+================================================================================
+5. REPOSITORY LAYOUT
+================================================================================
+
+Project root
+  README.md, RUNNING.md          — high-level setup and run instructions
+  render.yaml                  — Render.com-style deploy env hints (EMAIL_*)
+  start.sh                     — optional startup helper (if present)
+  PROJECT_DETAILS.txt          — this file
+
+backend/
+  manage.py
+  automater/                   — Django project (settings, urls, wsgi/asgi)
+  workflows/                   — main app
+    models.py                  — Workflow, ExecutionLog
+    serializers.py
+    views.py                   — ViewSets, AI views
+    urls.py                    — routes under /api/
+    engine.py                  — graph traversal and execution loop
+    node_registry.py           — maps node type string -> executor function
+    logger.py                  — in-memory log list builder for each run
+    executors/
+      trigger.py, http.py, condition.py, delay.py, logger.py
+      ai_node.py, email.py     — email automation backend
+
+frontend/
+  src/
+    App.jsx, main.jsx
+    pages/
+      Dashboard.jsx            — workflow list/create
+      WorkflowEditor.jsx       — editor shell, run, validation, AI modal
+      NotFound.jsx
+    components/
+      WorkflowBuilder.jsx      — React Flow canvas, drag/drop wiring
+      CustomNode.jsx           — visuals per node type
+      NodeSidebar.jsx          — palette of node types (includes Email)
+      NodeConfigPanel.jsx      — Email subject/body/manual list/Excel upload
+      ExecutionLogs.jsx        — polled execution timeline UI
+    api/workflowApi.js         — Axios wrappers
+
+
+================================================================================
+6. DATA MODEL (BACKEND)
+================================================================================
+
+Workflow
+  name: string (max 255)
+  description: text (optional)
+  json_definition: JSONField — stores React Flow-compatible structure:
+    - nodes: array of { id, type, position, data, ... }
+    - edges: array of { id, source, target, optional condition label, ... }
+    - optional keys consumed by engine: max_steps (default engine uses 100),
+      max_visits_per_node (default 10) if present on the definition root
+  created_at, updated_at: auto timestamps
+
+ExecutionLog
+  workflow: FK to Workflow (related_name: execution_logs)
+  status: "running" | "success" | "failed"
+  started_at: auto on create
+  finished_at: nullable
+  logs: JSONField (list of step entries — see logger.log_entry structure)
+  error_message: text (top-level failure message when run aborts)
+
+
+================================================================================
+7. REST API SURFACE
+================================================================================
+
+Base URL in development (via Vite proxy): "/api"
+
+Workflows (DefaultRouter on "workflows")
+  GET    /api/workflows/              — list workflows (ordered by -updated_at)
+  POST   /api/workflows/              — create workflow
+  GET    /api/workflows/{id}/         — retrieve
+  PUT    /api/workflows/{id}/         — update (includes json_definition)
+  DELETE /api/workflows/{id}/         — delete
+  POST   /api/workflows/{id}/run/    — executes workflow synchronously
+  GET    /api/workflows/{id}/logs/   — list ExecutionLog rows for workflow
+
+AI
+  POST   /api/ai/generate-workflow/  — body: { prompt } — generates or mocks
+                                         nodes/edges JSON
+  POST   /api/ai/node/               — body: { config, input } — runs AI node
+
+Auth (optional JWT)
+  POST   /api/auth/token/
+  POST   /api/auth/token/refresh/
+
+Note: WorkflowViewSet and several AI endpoints use AllowAny permission in code;
+JWT may still be configured for future stricter setups.
+
+
+================================================================================
+8. WORKFLOW EXECUTION ENGINE
+================================================================================
+
+File: backend/workflows/engine.py
+
+High-level algorithm:
+1. Parse nodes and edges; build adjacency list (each edge may carry condition).
+2. Determine start node(s):
+   - Prefer nodes where type == "trigger"
+   - Else: nodes with no incoming edges
+3. Initialize context with step counter and visit counts; start ExecutionLog if
+   a Workflow instance is passed.
+4. Loop:
+   - Enforce max_steps (from json_definition.max_steps, default 100).
+   - Enforce max_visits_per_node (from json_definition.max_visits_per_node,
+     default 10) to mitigate accidental infinite loops.
+   - Resolve executor from node_registry by node.type.
+   - Call executor(config=node.data, input_data=final_output, context=...).
+   - If executor returns a dict with status == "error", mark run failed, persist
+     logs, return summary immediately (downstream nodes are not executed).
+   - Append structured log entry (see logger.py).
+   - Compute next node:
+     - If output dict has key "branch" (e.g. condition node returns "true" or
+       "false"), pick the edge whose condition string matches case-insensitively.
+     - Else take the first outgoing edge.
+
+Return shape (success path): { status: "success", result: final_output, logs }
+
+When a structured node error occurs (such as Email configuration errors),
+result includes logs and failure details without raising a Python exception
+(unless an unexpected exception happens inside an executor).
+
+
+================================================================================
+9. NODE TYPES (SUMMARY)
+================================================================================
+
+Registered in backend/workflows/node_registry.py:
+
+trigger   — Seeds pipeline; passes initial_data from node configuration.
+http      — HTTP client request (executor in executors/http.py).
+condition — Compares a field from input dict to a configured value; returns
+             { branch: "true" | "false", ... } for routing.
+delay     — Sleeps configured seconds (executors/delay.py).
+logger    — Logs a message (workflow log entry).
+ai        — Calls OpenAI when configured (executors/ai_node.py).
+email     — Bulk send via Gmail SMTP (executors/email.py) — full detail below.
+
+Frontend registers the same set in WorkflowBuilder (nodeTypes) and NodeSidebar.
+
+
+================================================================================
+10. EMAIL AUTOMATION — COMPLETE SPECIFICATION
+================================================================================
+
+The Email node is implemented end-to-end in:
+  - Frontend configuration: frontend/src/components/NodeConfigPanel.jsx
+  - Pre-run validation: frontend/src/pages/WorkflowEditor.jsx (onRun)
+  - Backend executor: backend/workflows/executors/email.py
+
+
+10.1 User-facing behavior (frontend)
+-----------------------------------
+Configurable fields on the Email node (in addition to "label"):
+  - subject — plain text template; supports placeholder {{name}}
+  - body    — plain text template; supports placeholder {{name}}
+
+Recipients (exactly one source mode wins on the backend; UI enforces rules):
+
+  A) Manual recipients (up to 5 entries in UI)
+     - "+" adds a row with an email input.
+     - UI blocks adding beyond 5 and prompts to use Excel instead.
+     - Rows can be removed individually.
+
+  B) Excel bulk upload (.xlsx only)
+     - File picker accepts ".xlsx" only; other extensions are rejected alert.
+     - File read in browser via FileReader as Data URL; stripped to base64
+       payload stored in node.data.excel_file = { name, data }.
+
+Mutual exclusion in UI when Excel attached:
+  - "Add Email" and manual recipient inputs are DISABLED while excel_file set.
+  - Warning note: manual recipients are ignored when an Excel file is uploaded.
+
+Removing Excel re-enables manual entry (clears excel_file).
+
+
+10.2 Client-side validation before Run
+----------------------------------------
+File: WorkflowEditor.jsx inspects each node with type === "email" before calling
+POST /api/workflows/:id/run/:
+
+  1) subject AND body must be non-empty strings.
+  2) Recipients required: either at least one non-empty manual_emails entry OR
+     excel_file.data present (base64 uploaded).
+  3) If only manual list (no excel): each non-empty email must match a simple
+     pattern ^[^\s@]+@[^\s@]+\.[^\s@]+$
+
+If validation fails, an alert is shown and the run is cancelled (no request).
+
+
+10.3 Workflow JSON shape (persisted)
+-------------------------------------
+Within each email node's `data` object, relevant keys include:
+  - label: string (display)
+  - subject: string
+  - body: string
+  - manual_emails: string[] (may contain empty strings; backend filters)
+  - excel_file: null | { name: string, data: string (base64) }
+
+
+10.4 Backend executor behavior (authoritative)
+----------------------------------------------
+Function: execute_email(config, input_data, context)
+
+Configuration keys read from `config` (node.data):
+  - subject (required non-empty)
+  - body (required non-empty)
+  - manual_emails (list, default [])
+  - excel_file (optional dict with base64 in key "data")
+
+Step 1 — Template validation
+  Missing subject or body returns structured error:
+    status: "error", node: "email", message, error, hint
+
+Step 2 — Build recipient list
+  If excel_file is truthy:
+    - Decode base64 -> bytes, load with openpyxl load_workbook on BytesIO,
+      data_only=True.
+    - Use ACTIVE sheet (wb.active).
+    - Row 1 treated as HEADER (skipped).
+    - From row 2 onward, read columns 1 and 2 only:
+        Column A: Email
+        Column B: Name / First Name (used for personalization)
+    - Rows where column A matches a basic email regex are added:
+        ^[^\s@]+@[^\s@]+\.[^\s@]+$
+      Email trimmed; name trimmed (may be blank).
+    - Parse failures return structured Excel parsing error.
+
+  Else (no Excel):
+    - Iterate manual_emails; each valid regex match becomes a recipient with
+      name literal "User" (used for {{name}} replacement).
+    - Invalid or empty strings skipped silently.
+
+Step 3 — Non-empty recipients
+  If after filtering there are zero recipients → structured error
+  "Recipient list is empty".
+
+Step 4 — Recipient cap
+  Maximum 500 recipients per run. Above that → structured limit error listing
+  how many were found.
+
+Step 5 — SMTP credentials (environment)
+  email_user = os.environ.get("EMAIL_USER", "").strip()
+  email_pass = os.environ.get("EMAIL_PASS", "").strip().spaces removed
+
+  Missing either → structured error recommending env vars (message text in code
+  references Render dashboard — applicable for hosted setups).
+
+Step 6 — Sending via Gmail SMTP
+  Protocol: SMTP_SSL to smtp.gmail.com port 465
+  Single connection for entire recipient loop:
+    smtp.login(email_user, email_pass)
+
+  For each recipient (index i):
+    Batching throttle:
+      batch_size = 20
+      delay_between_batches = 2 seconds (time.sleep)
+      Sleep when i > 0 AND i % batch_size == 0
+      Effect: pause before sending mail 21, 41, ... to reduce bursts.
+
+    Personalization:
+      subject = subject_template with all "{{name}}" -> recipient["name"]
+      body    = body_template with all "{{name}}" -> recipient["name"]
+      Only simple string replace (not full templating).
+
+    MIME:
+      email.message.EmailMessage, set_content(body) — plain text only.
+      Headers: Subject, From = EMAIL_USER, To = recipient email.
+
+    send_message(msg)
+    Exceptions per recipient swallowed: increment failed count, continue loop.
+
+ Step 7 — Success response (always after full pass through list)
+    status: "success"
+    node: "email"
+    message: includes counts "Bulk email complete: X sent, Y failed"
+    data: { total, sent, failed }
+
+Authentication failure (SMTPAuthenticationError):
+  status: "error", hint to verify Gmail App Password.
+
+Other SMTP/network errors:
+  status: "error", generic hint about network or SMTP limits.
+
+
+10.5 Personalization reference
+-------------------------------
+Placeholder: {{name}}
+
+  - Excel path: uses value from column 2 (after header). If blank, replacement
+    is empty string (subject/body still sent).
+  - Manual path: name is always the string "User" for every recipient.
+
+There is no support in current code for additional placeholders (e.g. company).
+
+
+10.6 Excel file format (required layout)
+---------------------------------------
+  - Format: .xlsx
+  - First row: headers (ignored by parser)
+  - Data from row 2:
+      Column 1: email address
+      Column 2: first name (or display name) for {{name}}
+
+Only the active sheet is read.
+
+
+10.7 Dependencies for email
+----------------------------
+  - openpyxl (backend)
+  - Python smtplib + ssl (stdlib)
+
+
+10.8 Gmail account setup (operational)
+--------------------------------------
+The implementation assumes a Gmail mailbox for sending.
+
+  - Use an App Password when Google 2-Step Verification is enabled.
+  - Put credentials only in environment variables (EMAIL_USER, EMAIL_PASS),
+    not in workflow JSON. The workflow stores templates and recipient sources;
+    secrets stay on the server.
+
+Common deliverability notes (not enforced in code):
+  - Daily sending limits and reputation policies apply on Google's side.
+  - "Less secure apps" is deprecated; App Passwords are the supported path for
+    many automation scenarios with 2FA.
+
+
+10.9 Execution logging for email
+---------------------------------
+On success, the engine logs the final output dict (total/sent/failed, message).
+On structured email errors, the failing step includes message, error, and hint
+fields surfaced in the Execution Timeline UI (ExecutionLogs.jsx).
+
+
+================================================================================
+11. ENVIRONMENT VARIABLES AND DEPLOYMENT
+================================================================================
+
+Backend (see automater/settings.py and RUNNING.md):
+
+  DJANGO_SECRET_KEY        — production should set a strong value
+  DJANGO_DEBUG             — "true"/"false" (default true in dev pattern)
+  DJANGO_ALLOWED_HOSTS     — comma-separated hosts (default "*")
+
+  POSTGRES_*               — if POSTGRES_NAME set, switches DB to PostgreSQL;
+                             otherwise SQLite at backend/db.sqlite3
+
+  EMAIL_USER               — Gmail address used as SMTP login and From header
+  EMAIL_PASS               — Gmail App Password (spaces stripped by email code)
+  OPENAI_API_KEY           — optional; enables live AI generation / AI node
+
+render.yaml documents EMAIL_USER and EMAIL_PASS as sync:false secrets for a
+Docker-based web service name "automation-tool-all-in-one".
+
+CORS defaults allow http://localhost:5173 and :5174 for the SPA.
+
+
+================================================================================
+12. LOCAL DEVELOPMENT WORKFLOW
+================================================================================
+
+Summary (see RUNNING.md for exact commands):
+
+  Terminal A — Backend
+    cd backend
+    Create/activate venv, pip install -r requirements.txt
+    Create backend/.env with EMAIL_USER, EMAIL_PASS, optional OPENAI_API_KEY
+    python manage.py migrate
+    python manage.py runserver   → http://127.0.0.1:8000
+
+  Terminal B — Frontend
+    cd frontend
+    npm install
+    npm run dev                  → http://localhost:5173
+
+Vite proxies "/api" to Django at 127.0.0.1:8000.
+
+Typical user flow:
+  Open app → create/open workflow → drag nodes → connect edges → configure
+  Email node → Run Workflow → inspect Execution Timeline for step outputs and
+  any hints.
+
+
+================================================================================
+13. SECURITY, LIMITS, AND OPERATIONAL NOTES
+================================================================================
+
+Secrets
+  - Gmail password must not be committed. Use .env locally; platform secrets
+    in production.
+  - Uploaded Excel is embedded as base64 inside json_definition when saved; this
+    may be sensitive (PII). Protect API and database access accordingly.
+
+API permissions
+  - Current ViewSet uses AllowAny; treat deployments as trusted networks or add
+    authentication hardening before public exposure.
+
+Email limits (application-enforced)
+  - Up to 500 recipients per Email node execution.
+  - UI limits manual entry to 5 addresses; larger lists require Excel.
+
+Email features not implemented
+  - HTML email bodies, attachments, CC/BCC, custom From name, reply-to,
+    per-recipient subject variants, or non-Gmail SMTP hosts without code change.
+
+Engine limits
+  - max_steps and max_visits_per_node guard against runaway graphs.
+
+AI generator
+  - System prompt in views.py lists node types for generation; it may not always
+    include "email" in the model instruction — workflows with Email nodes are
+    still fully supported manually in the UI.
+
+Structured condition caveats
+  - The "in" operator expects `value` in config usable with Python membership;
+    JSON payloads may coerce types unexpectedly — test branch edges carefully.
+
+--------------------------------------------------------------------------------
+END OF DOCUMENT
+--------------------------------------------------------------------------------
